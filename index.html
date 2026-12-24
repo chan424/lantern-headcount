@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Headcount · Lantern Bench</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,560&family=Outfit:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="bench.css" />
+</head>
+<body>
+  <main class="app stack">
+    <header class="spread">
+      <div>
+        <p class="kicker">Video counter</p>
+        <h1>Headcount</h1>
+        <p class="note">People are counted when they move across the center line. Use the drill, a camera, or a video file. This is a teaching counter, not a security system.</p>
+      </div>
+    </header>
+    <div class="row" role="tablist">
+      <button class="chip on" type="button" data-mode="drill">Drill</button>
+      <button class="chip" type="button" data-mode="live">Camera</button>
+      <button class="chip" type="button" data-mode="file">Video file</button>
+    </div>
+    <div class="stage" id="stage">
+      <canvas id="view"></canvas>
+    </div>
+    <video id="vid" playsinline autoplay muted style="position:absolute;width:2px;height:2px;opacity:0"></video>
+    <section class="grid-3">
+      <article class="card pad stat"><span>In view</span><b id="n-view">0</b></article>
+      <article class="card pad stat"><span>Entries</span><b id="n-in">0</b></article>
+      <article class="card pad stat"><span>Exits</span><b id="n-out">0</b></article>
+    </section>
+    <div class="row">
+      <label class="row">Sensitivity <input id="sens" type="range" min="16" max="60" value="30" /></label>
+      <button class="btn ghost" id="reset" type="button">Reset counts</button>
+      <button class="btn ghost" id="flip" type="button" hidden>Flip camera</button>
+      <label class="btn ghost" id="file-label" hidden>Choose video<input id="file" type="file" accept="video/*" hidden /></label>
+    </div>
+    <p class="note" id="msg">The drill is walking figures through a doorway so you can see the counter work.</p>
+    <section class="card pad stack">
+      <h2>Recent crossings</h2>
+      <ul id="log" class="pins"></ul>
+    </section>
+  </main>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const canvas = $("view");
+    const ctx = canvas.getContext("2d");
+    const video = $("vid");
+    const off = document.createElement("canvas");
+    off.width = 640;
+    off.height = 360;
+    const octx = off.getContext("2d", { willReadFrequently: true });
+    const small = document.createElement("canvas");
+    const GW = 96, GH = 54;
+    small.width = GW;
+    small.height = GH;
+    const sctx = small.getContext("2d", { willReadFrequently: true });
+    let mode = "drill";
+    let facing = "user";
+    let stream = null;
+    let entries = 0, exits = 0, inView = 0;
+    let log = [];
+    let bg = new Float32Array(GW * GH);
+    let warmed = 0;
+    let prev = [];
+    let lastUi = 0;
+    const walkers = [
+      { x: -60, y: 168, v: 1.6, shade: 0, s: 1 },
+      { x: -180, y: 188, v: 1.15, shade: 1, s: 0.92 },
+      { x: 720, y: 150, v: -1.4, shade: 0, s: 1.05 },
+      { x: -300, y: 200, v: 1.8, shade: 1, s: 0.88 },
+      { x: 860, y: 176, v: -1.05, shade: 0, s: 0.96 },
+    ];
+
+    function resetModel() {
+      bg = new Float32Array(GW * GH);
+      warmed = 0;
+      prev = [];
+    }
+    function resetCounts() {
+      entries = 0;
+      exits = 0;
+      log = [];
+      renderStats();
+    }
+    function renderStats() {
+      $("n-view").textContent = String(inView);
+      $("n-in").textContent = String(entries);
+      $("n-out").textContent = String(exits);
+      const ul = $("log");
+      ul.innerHTML = "";
+      if (!log.length) {
+        const li = document.createElement("li");
+        li.textContent = "No crossings yet.";
+        ul.appendChild(li);
+        return;
+      }
+      for (const item of log.slice(0, 8)) {
+        const li = document.createElement("li");
+        const t = document.createElement("span");
+        t.textContent = item.t;
+        const d = document.createElement("span");
+        d.textContent = item.dir;
+        li.append(t, d);
+        ul.appendChild(li);
+      }
+    }
+    function drawPerson(x, y, scale, shade) {
+      octx.save();
+      octx.translate(x, y);
+      octx.scale(scale, scale);
+      octx.fillStyle = shade ? "#245e4e" : "#1c1915";
+      octx.beginPath();
+      octx.arc(0, -30, 11, 0, Math.PI * 2);
+      octx.fill();
+      octx.fillStyle = shade ? "#c4512c" : "#1c1915";
+      octx.fillRect(-13, -16, 26, 40);
+      octx.restore();
+    }
+    function paintSource() {
+      octx.fillStyle = "#cfc6b8";
+      octx.fillRect(0, 0, 640, 360);
+      octx.fillStyle = "#b7ad9e";
+      octx.fillRect(0, 230, 640, 130);
+      octx.fillStyle = "#efe8dc";
+      octx.fillRect(250, 70, 140, 230);
+      if (mode === "drill") {
+        for (const p of walkers) {
+          p.x += p.v * 7;
+          if (p.v > 0 && p.x > 760) p.x = -90 - Math.random() * 80;
+          if (p.v < 0 && p.x < -90) p.x = 760 + Math.random() * 80;
+          drawPerson(p.x, p.y, p.s, p.shade);
+        }
+      } else if (video.readyState >= 2) {
+        octx.drawImage(video, 0, 0, 640, 360);
+      } else {
+        octx.fillStyle = "#1c1915";
+        octx.fillRect(0, 0, 640, 360);
+        octx.fillStyle = "#f3eee6";
+        octx.font = "22px Outfit, sans-serif";
+        octx.fillText(mode === "file" ? "Choose a video file" : "Waiting for the camera", 150, 180);
+      }
+    }
+    function blobs(mask) {
+      const seen = new Uint8Array(GW * GH);
+      const boxes = [];
+      const stack = [];
+      for (let i = 0; i < mask.length; i++) {
+        if (!mask[i] || seen[i]) continue;
+        stack.push(i);
+        seen[i] = 1;
+        let minX = GW, minY = GH, maxX = 0, maxY = 0, count = 0, sumX = 0, sumY = 0;
+        while (stack.length) {
+          const p = stack.pop();
+          const x = p % GW;
+          const y = (p / GW) | 0;
+          count++;
+          sumX += x;
+          sumY += y;
+          if (x < minX) minX = x;
+          if (y < minY) minY = y;
+          if (x > maxX) maxX = x;
+          if (y > maxY) maxY = y;
+          const nbrs = [p - 1, p + 1, p - GW, p + GW];
+          for (const n of nbrs) {
+            if (n < 0 || n >= mask.length || seen[n] || !mask[n]) continue;
+            const nx = n % GW;
+            if (Math.abs(nx - x) > 1) continue;
+            seen[n] = 1;
+            stack.push(n);
+          }
+        }
+        const w = maxX - minX + 1;
+        const h = maxY - minY + 1;
+        if (count >= 10 && h > 4 && w < GW * 0.7) {
+          boxes.push({ x: minX, y: minY, w, h, cx: sumX / count, cy: sumY / count });
+        }
+      }
+      return boxes;
+    }
+    function detect() {
+      sctx.drawImage(off, 0, 0, GW, GH);
+      const frame = sctx.getImageData(0, 0, GW, GH).data;
+      const mask = new Uint8Array(GW * GH);
+      const thresh = Number($("sens").value);
+      if (warmed < 6) {
+        for (let i = 0; i < GW * GH; i++) {
+          bg[i] = frame[i * 4] * 0.299 + frame[i * 4 + 1] * 0.587 + frame[i * 4 + 2] * 0.114;
+        }
+        warmed++;
+        return [];
+      }
+      for (let i = 0; i < GW * GH; i++) {
+        const g = frame[i * 4] * 0.299 + frame[i * 4 + 1] * 0.587 + frame[i * 4 + 2] * 0.114;
+        mask[i] = Math.abs(g - bg[i]) > thresh ? 1 : 0;
+        bg[i] = bg[i] * 0.94 + g * 0.06;
+      }
+      return blobs(mask);
+    }
+    function track(boxes) {
+      const line = GW / 2;
+      const curr = boxes.map((b) => ({ x: b.cx, y: b.cy, side: b.cx < line ? -1 : 1 }));
+      const pool = prev.slice();
+      for (const c of curr) {
+        let best = -1;
+        let bestD = 14;
+        for (let i = 0; i < pool.length; i++) {
+          const d = Math.hypot(pool[i].x - c.x, pool[i].y - c.y);
+          if (d < bestD) { bestD = d; best = i; }
+        }
+        if (best >= 0) {
+          const p = pool[best];
+          pool.splice(best, 1);
+          const stamp = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" });
+          if (p.side < 0 && c.side > 0) {
+            entries++;
+            log.unshift({ t: stamp, dir: "Entry" });
+            log = log.slice(0, 20);
+          } else if (p.side > 0 && c.side < 0) {
+            exits++;
+            log.unshift({ t: stamp, dir: "Exit" });
+            log = log.slice(0, 20);
+          }
+        }
+      }
+      prev = curr;
+      inView = boxes.length;
+    }
+    function drawView(boxes) {
+      const rect = canvas.getBoundingClientRect();
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const w = Math.max(320, rect.width);
+      const h = Math.max(180, rect.height);
+      if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+        canvas.width = Math.floor(w * dpr);
+        canvas.height = Math.floor(h * dpr);
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.drawImage(off, 0, 0, w, h);
+      ctx.strokeStyle = "#c4512c";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([8, 8]);
+      ctx.beginPath();
+      ctx.moveTo(w / 2, 12);
+      ctx.lineTo(w / 2, h - 12);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.strokeStyle = "#245e4e";
+      ctx.lineWidth = 2;
+      ctx.font = "600 13px Outfit, sans-serif";
+      ctx.fillStyle = "#fffdf8";
+      for (const b of boxes) {
+        const x = (b.x / GW) * w;
+        const y = (b.y / GH) * h;
+        const bw = (b.w / GW) * w;
+        const bh = (b.h / GH) * h;
+        ctx.strokeRect(x, y, bw, bh);
+      }
+    }
+    let last = 0;
+    function loop(t) {
+      requestAnimationFrame(loop);
+      if (t - last < 70) return;
+      last = t;
+      paintSource();
+      const boxes = detect();
+      track(boxes);
+      drawView(boxes);
+      if (t - lastUi > 200) {
+        lastUi = t;
+        renderStats();
+      }
+    }
+    async function startCam() {
+      stopCam();
+      $("msg").textContent = "Allow the camera. Walk across the line. Standing still fades into the background.";
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing }, audio: false });
+        video.srcObject = stream;
+        await video.play();
+        resetModel();
+      } catch {
+        $("msg").textContent = "Camera permission was denied. The drill still runs if you switch back.";
+      }
+    }
+    function stopCam() {
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+      stream = null;
+      video.srcObject = null;
+    }
+    document.querySelectorAll("[data-mode]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        mode = btn.getAttribute("data-mode");
+        document.querySelectorAll("[data-mode]").forEach((b) => b.classList.toggle("on", b === btn));
+        $("flip").hidden = mode !== "live";
+        $("file-label").hidden = mode !== "file";
+        stopCam();
+        if (mode === "file") {
+          video.removeAttribute("src");
+          video.load();
+        }
+        resetModel();
+        if (mode === "live") await startCam();
+        if (mode === "drill") $("msg").textContent = "The drill is walking figures through a doorway so you can see the counter work.";
+        if (mode === "file") $("msg").textContent = "Pick a video of people walking past the camera. Point the line at a doorway if you can.";
+      });
+    });
+    $("reset").addEventListener("click", resetCounts);
+    $("flip").addEventListener("click", async () => {
+      facing = facing === "user" ? "environment" : "user";
+      await startCam();
+    });
+    $("file").addEventListener("change", () => {
+      const file = $("file").files && $("file").files[0];
+      if (!file) return;
+      stopCam();
+      video.src = URL.createObjectURL(file);
+      video.loop = true;
+      video.play();
+      resetModel();
+      $("msg").textContent = "Playing " + file.name + ". Counts update as people cross the line.";
+    });
+    $("sens").addEventListener("input", resetModel);
+    renderStats();
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
